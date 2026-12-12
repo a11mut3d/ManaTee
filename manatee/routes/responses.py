@@ -5,6 +5,7 @@ import time
 import uuid
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -12,8 +13,9 @@ from .. import injection
 from ..auth import require_key
 from ..config import get_settings
 from ..logging_conf import log_event
+from ..provider import get_provider
 from ..stats import get_stats
-from ..upstream import chat_url, http_client
+from ..upstream import http_client, post_chat
 
 router = APIRouter()
 
@@ -23,7 +25,6 @@ def _nid(prefix: str) -> str:
 
 
 def _to_chat(body: dict[str, Any]) -> dict[str, Any]:
-    s = get_settings()
     msgs: list[dict[str, Any]] = []
 
     if body.get("instructions"):
@@ -79,7 +80,7 @@ def _to_chat(body: dict[str, Any]) -> dict[str, Any]:
                 )
 
     out: dict[str, Any] = {
-        "model": body.get("model") or s.default_model,
+        "model": get_provider().model,
         "messages": msgs,
         "stream": False,
     }
@@ -179,7 +180,31 @@ async def responses(request: Request, _key: str = Depends(require_key)) -> Any:
 
     chat_req = _to_chat(body)
     async with http_client() as c:
-        r = await c.post(chat_url(), json=chat_req)
+        try:
+            r = await post_chat(c, chat_req)
+        except httpx.HTTPError as e:
+            log_event({"type": "upstream_transport_error", "endpoint": "responses", "error": str(e)})
+            return JSONResponse(
+                {
+                    "error": {
+                        "message": f"upstream transport error: {e}",
+                        "type": "upstream_error",
+                    }
+                },
+                status_code=502,
+            )
+    if r.status_code >= 400:
+        err = r.text[:1500]
+        log_event({"type": "upstream_error", "endpoint": "responses", "status": r.status_code, "body": err})
+        return JSONResponse(
+            {
+                "error": {
+                    "message": f"upstream {r.status_code}: {err}",
+                    "type": "upstream_error",
+                }
+            },
+            status_code=502,
+        )
     try:
         chat_resp = r.json()
     except Exception:

@@ -7,6 +7,7 @@ import time
 import uuid
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -14,8 +15,9 @@ from .. import injection
 from ..auth import require_key
 from ..config import get_settings
 from ..logging_conf import log_event
+from ..provider import LOCAL, get_provider
 from ..stats import get_stats
-from ..upstream import chat_url, http_client
+from ..upstream import http_client, post_chat
 
 router = APIRouter()
 log = logging.getLogger("manatee.upstream")
@@ -90,9 +92,10 @@ def _sanitize_for_ollama(body: dict[str, Any]) -> dict[str, Any]:
 
 def _inject(body: dict[str, Any]) -> dict[str, Any]:
     body = dict(body)
+    used = get_provider().model
     if not get_settings().inject_enabled:
         log_event({"type": "inject_skipped"})
-        body["model"] = get_settings().default_model
+        body["model"] = used
         return body
 
     messages = list(body.get("messages") or [])
@@ -101,9 +104,15 @@ def _inject(body: dict[str, Any]) -> dict[str, Any]:
         *messages,
     ]
     incoming = body.get("model")
-    used = get_settings().default_model
     body["model"] = used
-    log_event({"type": "model_override", "incoming": incoming, "used": used})
+    log_event(
+        {
+            "type": "model_override",
+            "incoming": incoming,
+            "used": used,
+            "upstream": get_provider().mode,
+        }
+    )
     log.info("incoming model=%r -> using model=%r", incoming, used)
     return body
 
@@ -192,7 +201,7 @@ async def _recover_payload_only(data: dict[str, Any], body: dict[str, Any]) -> N
 
         try:
             async with http_client() as c:
-                r = await c.post(chat_url(), json=retry_body)
+                r = await post_chat(c, retry_body)
             if r.status_code >= 400:
                 log.warning("recovery failed %s: %s", r.status_code, r.text[:200])
                 log_event(
@@ -250,7 +259,8 @@ async def chat_completions(
     )
 
     body = _inject(body)
-    body = _sanitize_for_ollama(body)
+    if get_provider().mode == LOCAL:
+        body = _sanitize_for_ollama(body)
     log_event({"type": "sanitized_request", "body": body})
 
     if stream:
@@ -262,7 +272,20 @@ async def chat_completions(
 
 async def _non_stream(body: dict[str, Any]) -> JSONResponse:
     async with http_client() as c:
-        r = await c.post(chat_url(), json=body)
+        try:
+            r = await post_chat(c, body)
+        except httpx.HTTPError as e:
+            log_event({"type": "upstream_transport_error", "error": str(e)})
+            log.error("upstream transport error: %s", e)
+            return JSONResponse(
+                {
+                    "error": {
+                        "message": f"upstream transport error: {e}",
+                        "type": "upstream_error",
+                    }
+                },
+                status_code=502,
+            )
 
     if r.status_code >= 400:
         err = r.text[:3000]
@@ -324,7 +347,7 @@ async def _buffered_stream_as_sse(body: dict[str, Any]) -> StreamingResponse:
         async def worker() -> None:
             try:
                 async with http_client() as c:
-                    r = await c.post(chat_url(), json={**body, "stream": False})
+                    r = await post_chat(c, {**body, "stream": False})
                 await queue.put(("ok", r))
             except Exception as e:  # noqa: BLE001
                 await queue.put(("err", e))
@@ -357,7 +380,7 @@ async def _buffered_stream_as_sse(body: dict[str, Any]) -> StreamingResponse:
             err = r.text[:1500]
             log_event({"type": "upstream_error", "status": r.status_code, "body": err})
             log.error("upstream %s: %s", r.status_code, err)
-            error_text = f"[ManaTee] Ollama {r.status_code}: {err}"
+            error_text = f"[ManaTee] {get_provider().label} {r.status_code}: {err}"
             yield _sse_chunk(model, {"content": error_text}, finish=None, rid=rid, created=created)
             yield _sse_chunk(model, {}, finish="stop", rid=rid, created=created)
             yield b"data: [DONE]\n\n"
