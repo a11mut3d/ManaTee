@@ -13,11 +13,14 @@ from .config import get_settings
 
 
 class KeyStore:
+    _FLUSH_EVERY = 20
+
     def __init__(self, path: str) -> None:
         self._path = Path(path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._data: dict[str, dict[str, Any]] = {}
+        self._pending = 0
         self._load()
 
     def _load(self) -> None:
@@ -34,6 +37,10 @@ class KeyStore:
         self._path.write_text(
             json.dumps(self._data, indent=2, ensure_ascii=False), "utf-8"
         )
+        try:
+            self._path.chmod(0o600)
+        except OSError:
+            pass
 
     def create(self, label: str = "") -> str:
         with self._lock:
@@ -48,13 +55,25 @@ class KeyStore:
             return key
 
     def validate(self, key: str) -> dict[str, Any] | None:
-        rec = self._data.get(key)
-        return rec if rec and rec.get("active") else None
+        with self._lock:
+            rec = self._data.get(key)
+            return dict(rec) if rec and rec.get("active") else None
 
     def record_use(self, key: str) -> None:
-        rec = self._data.get(key)
-        if rec:
+        with self._lock:
+            rec = self._data.get(key)
+            if not rec:
+                return
             rec["requests"] = int(rec.get("requests", 0)) + 1
+            self._pending += 1
+            if self._pending >= self._FLUSH_EVERY:
+                self._pending = 0
+                self._flush()
+
+    def flush(self) -> None:
+        with self._lock:
+            self._pending = 0
+            self._flush()
 
     def revoke(self, key: str) -> bool:
         with self._lock:

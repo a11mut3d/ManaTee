@@ -14,9 +14,18 @@ class Settings(BaseSettings):
     )
 
     # upstream
+    upstream_mode: str = "local"  # local | external
     ollama_url: str = "http://127.0.0.1:11434"
     default_model: str = "qwen2.5-coder:7b"
     upstream_timeout: float = 600.0
+    upstream_connect_timeout: float = 10.0
+    upstream_retries: int = 2
+
+    # external OpenAI-compatible upstream
+    external_base_url: str = "https://api.openai.com/v1"
+    external_api_key: str = ""
+    external_model: str = "gpt-4o-mini"
+    external_headers: dict[str, str] = {}
 
     # server
     host: str = "0.0.0.0"

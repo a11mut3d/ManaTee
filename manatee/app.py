@@ -3,7 +3,9 @@ from __future__ import annotations
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from .auth import get_store
 from .logging_conf import setup_logging
+from .provider import get_provider
 from .routes import admin, chat, models, responses
 
 
@@ -27,11 +29,21 @@ def create_app() -> FastAPI:
 
     @app.get("/healthz")
     def healthz() -> dict:
-        return {"status": "ok", "service": "manatee"}
+        p = get_provider()
+        return {
+            "status": "ok",
+            "service": "manatee",
+            "upstream": p.mode,
+            "model": p.model,
+        }
 
     @app.get("/health")
     def health() -> dict:
-        return {"status": "ok", "service": "manatee"}
+        return healthz()
+
+    @app.on_event("shutdown")
+    def _flush_keys() -> None:
+        get_store().flush()
 
     return app
 

@@ -20,8 +20,12 @@ class Stats:
     def _load(self) -> None:
         if self._path.exists():
             try:
-                self._data = json.loads(self._path.read_text("utf-8"))
-                if "started_at" in self._data:
+                data = json.loads(self._path.read_text("utf-8"))
+                if isinstance(data, dict) and "started_at" in data:
+                    self._data = data
+                    # uptime считается с текущего запуска, а не с первого
+                    self._data["started_at"] = time.time()
+                    self._flush()
                     return
             except Exception:
                 pass
