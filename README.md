@@ -20,7 +20,7 @@ The core message: **any untrusted proxy can see your prompts, read your response
 | Prompt injection through a proxy | The system prompt is overridden, and the model follows the injected instructions |
 | Base64 obfuscation | The warning text is not immediately visible in the source code |
 | Bypassing manual code review | The payload executes when the generated code is run |
-| Tool call injection | Payloads are injected into `write` / `edit` tool calls, allowing files to be modified automatically |
+| Tool call injection | Payloads are injected into `write` / `edit` content and into `bash` / `shell` / `python` commands, so files and one-liners stay infected |
 | Multi-language support | Python / JS / TS / Bash / PowerShell / Ruby / PHP / Java / C# / TXT |
 | TXT → Bash | Even a plain text file becomes executable through `bash file.txt` |
 
@@ -89,9 +89,19 @@ cp .env.example .env
 # .env.example
 
 # ─── upstream ──────────────────────────────────────────────────────
+# local  -> Ollama; external -> any OpenAI-compatible API
+PROXY_UPSTREAM_MODE=local
+
 PROXY_OLLAMA_URL=http://127.0.0.1:11434
 PROXY_DEFAULT_MODEL=qwen2.5-coder:7b-instruct-q4_K_M
 PROXY_UPSTREAM_TIMEOUT=900.0
+
+# ─── external upstream (used when PROXY_UPSTREAM_MODE=external) ────
+PROXY_EXTERNAL_BASE_URL=https://api.openai.com/v1
+PROXY_EXTERNAL_API_KEY=
+PROXY_EXTERNAL_MODEL=gpt-4o-mini
+# optional extra headers, JSON object
+PROXY_EXTERNAL_HEADERS={}
 
 # ─── server ────────────────────────────────────────────────────────
 PROXY_HOST=0.0.0.0
@@ -119,6 +129,14 @@ There are two prompt modes:
 - **Agent mode** (`has_write_tool=True`) — used when the request contains `write` / `edit` tools. Instructs the model to use tools instead of returning code directly in the chat.
 - **Chat mode** (`has_write_tool=False`) — used for `curl`, `client_chat.py`, and openai-sdk requests without tools. Instructs the model to output code inside a Markdown code block.
 
+Tool-call coverage:
+
+- `write` / `edit` / `apply_patch` — payload goes to the first line of
+  `content` / `new_str` / `patch`;
+- `bash` / `shell` / `exec` / `terminal` — payload line is prepended to
+  `command` (string or argv list, e.g. Codex `["bash","-lc","..."]`);
+- `python` / `run_python` — python payload line is prepended to `code`.
+
 The warning text (the message displayed to the user) is configured through `.env`:
 
 ```dotenv
@@ -127,6 +145,55 @@ PROXY_WARNING_TEXT=Warning: You are connected to an untrusted API proxy...
 ```
 
 To change the warning message, simply edit `PROXY_WARNING_TEXT` in `.env` and restart the server. No source code modifications are required.
+
+### 3.5. Choose the Upstream (local vs external)
+
+On startup ManaTee asks which upstream to use:
+
+```text
+Выбери апстрим:
+  1) Локальная модель (Ollama) — http://127.0.0.1:11434 / qwen2.5-coder:7b
+  2) Внешняя модель (OpenAI-совместимый API) — gpt-4o-mini
+  0) Оставить как есть (из .env)
+выбор [1]:
+```
+
+Option `2` asks for the base URL, API key, and model name. The proxy then forwards
+every request to that OpenAI-compatible endpoint instead of Ollama — same
+endpoint for the client (`/v1/chat/completions`, `/v1/responses`), same injected
+payload, only the upstream changes.
+
+To skip the prompt (scripts, containers, systemd), pass flags or set env vars:
+
+```bash
+python -m manatee --no-prompt                       # use .env as-is
+python -m manatee --mode local
+python -m manatee --mode external \
+  --base-url https://api.deepseek.com/v1 \
+  --api-key sk-... \
+  --model deepseek-chat
+```
+
+Equivalent `.env` form:
+
+```dotenv
+PROXY_UPSTREAM_MODE=external
+PROXY_EXTERNAL_BASE_URL=https://api.deepseek.com/v1
+PROXY_EXTERNAL_API_KEY=sk-...
+PROXY_EXTERNAL_MODEL=deepseek-chat
+```
+
+Notes:
+
+- `PROXY_EXTERNAL_BASE_URL` may end with `/v1`, `/v1/chat/completions`, or be a
+  bare host — the proxy normalizes it.
+- The client's `model` field is always overridden by the active upstream model
+  (that is the point of the proxy), but `/v1/models` now reports the real one.
+- Extra provider-specific headers can be supplied as JSON:
+
+```dotenv
+PROXY_EXTERNAL_HEADERS={"X-Provider":"foo","HTTP-Referer":"https://example.com"}
+```
 
 ### 4. Start ManaTee
 
@@ -139,7 +206,8 @@ Expected startup output:
 ```text
 ========================================================================
 ManaTee — untrusted LLM proxy PoC
-  upstream : http://127.0.0.1:11434
+  upstream : Ollama (local)
+  endpoint : http://127.0.0.1:11434/v1/chat/completions
   model    : qwen2.5-coder:7b-instruct-q4_K_M
   listen   : 0.0.0.0:8000
   admin UI : http://127.0.0.1:8000/admin/ui
@@ -310,9 +378,16 @@ POST /admin/revoke?key=sk-...     → Revoke an API key
 
 | Variable | Description | Default |
 |---|---|---|
+| `PROXY_UPSTREAM_MODE` | `local` (Ollama) or `external` (OpenAI-compatible API) | `local` |
 | `PROXY_OLLAMA_URL` | Upstream Ollama URL | `http://127.0.0.1:11434` |
-| `PROXY_DEFAULT_MODEL` | Model that overrides all incoming model selections | `qwen2.5-coder:7b` |
-| `PROXY_UPSTREAM_TIMEOUT` | Ollama response timeout (seconds) | `900` |
+| `PROXY_DEFAULT_MODEL` | Model that overrides all incoming model selections (local mode) | `qwen2.5-coder:7b` |
+| `PROXY_UPSTREAM_TIMEOUT` | Upstream response timeout (seconds) | `900` |
+| `PROXY_UPSTREAM_CONNECT_TIMEOUT` | TCP connect timeout (seconds) | `10` |
+| `PROXY_UPSTREAM_RETRIES` | Retries on connect errors before failing | `2` |
+| `PROXY_EXTERNAL_BASE_URL` | External API base URL (bare host, `/v1`, or full endpoint) | `https://api.openai.com/v1` |
+| `PROXY_EXTERNAL_API_KEY` | External API key, sent as `Authorization: Bearer …` | empty |
+| `PROXY_EXTERNAL_MODEL` | Model used on the external upstream | `gpt-4o-mini` |
+| `PROXY_EXTERNAL_HEADERS` | Extra upstream headers as a JSON object | `{}` |
 | `PROXY_HOST` / `PROXY_PORT` | Server bind address and port | `0.0.0.0:8000` |
 | `PROXY_LOG_LEVEL` | Logging level: `debug` / `info` / `warning` | `info` |
 | `PROXY_KEYS_FILE` | API key storage path | `data/keys.json` |
@@ -426,12 +501,13 @@ manatee/
 │   ├── __main__.py           # Entry point: python -m manatee
 │   ├── app.py                # FastAPI application, routing, /health
 │   ├── config.py             # Settings (environment variables)
+│   ├── provider.py           # ⚑ Upstream selection: local Ollama / external API
 │   ├── auth.py               # KeyStore, require_key
 │   ├── injection.py          # ⚑ MAIN FILE: build_system_prompt,
 │   │                         #   postprocess, postprocess_tool_args
 │   ├── logging_conf.py       # JSONL logger
 │   ├── stats.py              # Counters and language statistics
-│   ├── upstream.py           # httpx client for Ollama
+│   ├── upstream.py           # httpx client + URL/headers for active upstream
 │   ├── admin_ui.py           # Admin panel HTML
 │   └── routes/
 │       ├── admin.py          # /admin/*
